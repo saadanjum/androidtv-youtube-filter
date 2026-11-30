@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
@@ -14,36 +15,112 @@ import java.util.concurrent.Executors
 class LocalPortalServer(
     private val context: Context,
     private val repository: FilterConfigRepository,
-    private val port: Int = 8080
+    private val preferredPort: Int = 8080
 ) {
     @Volatile
     private var running = false
+
+    @Volatile
+    var activePort: Int = preferredPort
+        private set
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
     private val executor = Executors.newCachedThreadPool()
 
+    fun isHealthy(): Boolean {
+        val sock = serverSocket
+        return running && sock != null && sock.isBound && !sock.isClosed
+    }
+
+    @Synchronized
+    fun ensureStarted() {
+        if (isHealthy()) return
+        stop()
+        start()
+    }
+
+    @Synchronized
     fun start() {
-        if (running) return
+        if (isHealthy()) return
+        // Clean up any previous half-closed socket before starting
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
         running = true
+
         executor.execute {
-            try {
-                val socket = ServerSocket(port)
-                serverSocket = socket
-                while (running) {
-                    val client = socket.accept()
-                    executor.execute { handleClient(client) }
+            // Self-healing loop: if Android TV standby/sleep or Activity recreation interrupts the socket,
+            // automatically re-bind so the Parent Portal never stays dead.
+            val candidatePorts = listOf(preferredPort, 8081, 8888)
+            while (running) {
+                var boundSocket: ServerSocket? = null
+                for (candidate in candidatePorts) {
+                    try {
+                        val s = ServerSocket()
+                        s.reuseAddress = true
+                        s.bind(InetSocketAddress("0.0.0.0", candidate))
+                        boundSocket = s
+                        activePort = candidate
+                        break
+                    } catch (_: Exception) {
+                    }
                 }
-            } catch (_: Exception) {
-                // Socket closed or port in use
+
+                if (boundSocket == null) {
+                    // Wait 1.5s (e.g. while previous Activity's onDestroy releases the port) and retry
+                    try {
+                        Thread.sleep(1500L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+
+                serverSocket = boundSocket
+                try {
+                    while (running && !boundSocket.isClosed) {
+                        val client = boundSocket.accept()
+                        executor.execute {
+                            try {
+                                handleClient(client)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Socket closed or interrupted by standby/network reset
+                } finally {
+                    try {
+                        boundSocket.close()
+                    } catch (_: Exception) {
+                    }
+                    if (serverSocket === boundSocket) {
+                        serverSocket = null
+                    }
+                }
+
+                if (running) {
+                    try {
+                        Thread.sleep(1000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
             }
         }
     }
 
+    @Synchronized
     fun stop() {
         running = false
         try {
             serverSocket?.close()
         } catch (_: Exception) {
         }
+        serverSocket = null
     }
 
     private fun handleClient(client: Socket) {

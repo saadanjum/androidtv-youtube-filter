@@ -291,8 +291,10 @@ class MainActivity : Activity() {
     }
 
     private fun showPortalBannerBriefly() {
+        portalServer?.ensureStarted()
+        val livePort = portalServer?.activePort ?: PORTAL_PORT
         portalInfoBanner.text =
-            "Parent Filter Portal: http://${getLocalIpAddress()}:$PORTAL_PORT"
+            "Parent Filter Portal: http://${getLocalIpAddress()}:$livePort"
         portalInfoBanner.visibility = View.VISIBLE
         mainHandler.removeCallbacks(hideBannerRunnable)
         mainHandler.postDelayed(hideBannerRunnable, 10000L)
@@ -583,9 +585,10 @@ class MainActivity : Activity() {
             (event.keyCode == KeyEvent.KEYCODE_BACK && event.isLongPress)
         ) {
             showPortalBannerBriefly()
+            val livePort = portalServer?.activePort ?: PORTAL_PORT
             Toast.makeText(
                 this,
-                "Parent Portal: http://${getLocalIpAddress()}:$PORTAL_PORT",
+                "Parent Portal: http://${getLocalIpAddress()}:$livePort",
                 Toast.LENGTH_LONG
             ).show()
             return true
@@ -711,20 +714,35 @@ class MainActivity : Activity() {
 
     private fun getLocalIpAddress(): String {
         try {
+            var fallbackIp: String? = null
             val interfaces = NetworkInterface.getNetworkInterfaces()
             while (interfaces.hasMoreElements()) {
                 val intf = interfaces.nextElement()
+                if (!intf.isUp || intf.isLoopback || intf.isVirtual) continue
+                val name = intf.name.lowercase(Locale.ROOT)
                 val addrs = intf.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        return addr.hostAddress ?: "127.0.0.1"
+                        val ip = addr.hostAddress ?: continue
+                        if (name.startsWith("wlan") || name.startsWith("eth")) {
+                            return ip
+                        }
+                        if (fallbackIp == null) {
+                            fallbackIp = ip
+                        }
                     }
                 }
             }
+            if (fallbackIp != null) return fallbackIp
         } catch (_: Exception) {
         }
         return "127.0.0.1"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        portalServer?.ensureStarted()
     }
 
     override fun onPause() {

@@ -86,11 +86,11 @@ class LocalPortalServer(
                         executor.execute {
                             try {
                                 handleClient(client)
-                            } catch (_: Exception) {
+                            } catch (_: Throwable) {
                             }
                         }
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     // Socket closed or interrupted by standby/network reset
                 } finally {
                     try {
@@ -276,5 +276,27 @@ class LocalPortalServer(
         out.write(header.toByteArray(StandardCharsets.UTF_8))
         out.write(bytes)
         out.flush()
+    }
+
+    companion object {
+        @Volatile
+        private var instance: LocalPortalServer? = null
+
+        @Synchronized
+        fun getOrStart(
+            context: Context,
+            repository: FilterConfigRepository,
+            preferredPort: Int = 8080
+        ): LocalPortalServer {
+            val existing = instance
+            if (existing != null) {
+                existing.ensureStarted()
+                return existing
+            }
+            val created = LocalPortalServer(context.applicationContext, repository, preferredPort)
+            created.start()
+            instance = created
+            return created
+        }
     }
 }

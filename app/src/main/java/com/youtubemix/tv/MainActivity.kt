@@ -100,9 +100,7 @@ class MainActivity : Activity() {
 
         setContentView(rootLayout)
 
-        portalServer = LocalPortalServer(applicationContext, repository, PORTAL_PORT).also {
-            it.start()
-        }
+        portalServer = LocalPortalServer.getOrStart(applicationContext, repository, PORTAL_PORT)
 
         showPortalBannerBriefly()
         mainHandler.postDelayed(timerTickRunnable, 1000L)
@@ -755,7 +753,7 @@ class MainActivity : Activity() {
         stopNativeVoiceRecognizer()
         repository.flushRemainingSeconds()
         repository.removeListener(configListener)
-        portalServer?.stop()
+        // Keep portalServer alive in process even if user presses Back/Home on the TV
         webView.destroy()
         super.onDestroy()
     }

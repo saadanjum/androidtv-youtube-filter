@@ -17,11 +17,20 @@
     }
   }
 
+  function isYouTubeKidsPage() {
+    try {
+      return window.location.hostname.includes('youtubekids.com');
+    } catch (_) {
+      return false;
+    }
+  }
+
   function isMobileYouTubePage() {
     try {
       return (
-        window.location.hostname.includes('youtube.com') &&
-        !window.location.pathname.startsWith('/tv')
+        isYouTubeKidsPage() ||
+        (window.location.hostname.includes('youtube.com') &&
+          !window.location.pathname.startsWith('/tv'))
       );
     } catch (_) {
       return false;
@@ -389,6 +398,9 @@
     const renderer =
       unwrapped.tileRenderer ||
       unwrapped.videoWithContextRenderer ||
+      unwrapped.kidsCompactVideoRenderer ||
+      unwrapped.kidsVideoRenderer ||
+      unwrapped.kidsCompactPlaylistRenderer ||
       unwrapped.videoRenderer ||
       unwrapped.compactVideoRenderer ||
       unwrapped.gridVideoRenderer ||
@@ -866,7 +878,7 @@
     // Also hide the offending thumbnail tile on the browse/search grid so they don't even click it!
     try {
       const tiles = document.querySelectorAll(
-        'ytlr-tile-renderer, ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-lockup-view-model'
+        'ytlr-tile-renderer, ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-lockup-view-model, ytk-compact-video-renderer, ytk-video-renderer'
       );
       tiles.forEach((tile) => {
         const text = ((tile.textContent || '') + ' ' + (tile.getAttribute('aria-label') || '')).toLowerCase();
@@ -908,7 +920,9 @@
           if (window.history.length > 1) {
             window.history.back();
           } else {
-            window.location.href = 'https://m.youtube.com/';
+            window.location.href = isYouTubeKidsPage()
+              ? 'https://www.youtubekids.com/'
+              : 'https://m.youtube.com/';
           }
         }
       } catch (_) {}
@@ -1255,9 +1269,9 @@
           });
         }
 
-        // Sweep rendered mobile/tablet video cards
+        // Sweep rendered mobile/tablet & YouTube Kids video cards
         const mobileCards = document.querySelectorAll(
-          'ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-lockup-view-model'
+          'ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-lockup-view-model, ytk-compact-video-renderer, ytk-video-renderer, ytk-compact-playlist-renderer'
         );
         mobileCards.forEach((card) => {
           if (card.style.display === 'none') return;

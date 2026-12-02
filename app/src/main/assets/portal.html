@@ -164,6 +164,24 @@
     </div>
   </div>
 
+  <!-- 2b. Interface Mode Switcher (TV / Tablet YouTube / YouTube Kids) -->
+  <div class="card">
+    <h2>
+      <span>App Interface Mode</span>
+      <span class="badge" id="appModeBadge">Auto</span>
+    </h2>
+    <p class="desc">Choose which YouTube interface loads on this device. All your keyword, channel, transcript, and timer filters stay active in every mode.</p>
+    <div class="btn-grid">
+      <button id="modeBtn-auto" class="secondary small" onclick="setAppMode('auto')">Auto (Default)</button>
+      <button id="modeBtn-kids" class="secondary small" onclick="setAppMode('kids')">YouTube Kids</button>
+      <button id="modeBtn-tablet" class="secondary small" onclick="setAppMode('tablet')">Tablet YouTube</button>
+      <button id="modeBtn-tv" class="secondary small" onclick="setAppMode('tv')">TV Mode</button>
+    </div>
+    <div class="list-meta" style="margin-top: 10px;">
+      <strong>YouTube Kids</strong> shows your child profiles under your main Google account with smooth tablet scrolling. <strong>TV Mode</strong> uses the Smart TV interface.
+    </div>
+  </div>
+
   <!-- 3. Spoken Transcript Phrase Blacklist -->
   <div class="card">
     <h2>Spoken Transcript Blacklist</h2>
@@ -298,6 +316,21 @@
       document.getElementById('timerEnabledToggle').checked = data.timerEnabled;
       document.getElementById('timerLimitInput').value = data.timerLimitMinutes;
 
+      const activeMode = data.appMode || 'auto';
+      const modeLabels = {
+        auto: 'Auto',
+        kids: 'YouTube Kids',
+        tablet: 'Tablet YouTube',
+        tv: 'TV Mode'
+      };
+      document.getElementById('appModeBadge').textContent = modeLabels[activeMode] || activeMode;
+      ['auto', 'kids', 'tablet', 'tv'].forEach(m => {
+        const btn = document.getElementById('modeBtn-' + m);
+        if (btn) {
+          btn.className = m === activeMode ? 'small' : 'secondary small';
+        }
+      });
+
       const timerText = document.getElementById('timerRemainingText');
       const badge = document.getElementById('timerBadge');
       if (!data.timerEnabled) {
@@ -398,6 +431,12 @@
     async function toggleSetting(key, value) {
       await apiCall('/api/settings', 'POST', { [key]: value });
       showToast('Updated!');
+      fetchStatus();
+    }
+
+    async function setAppMode(mode) {
+      await apiCall('/api/settings', 'POST', { appMode: mode });
+      showToast('Switching app mode...');
       fetchStatus();
     }
 

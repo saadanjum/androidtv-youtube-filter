@@ -113,6 +113,17 @@ class FilterConfigRepository(context: Context) {
             notifyListeners()
         }
 
+    // "auto" (TV->tv, Tablet->tablet), "kids" (youtubekids.com), "tablet" (m.youtube.com), "tv" (youtube.com/tv)
+    var appMode: String
+        get() = prefs.getString(KEY_APP_MODE, "auto") ?: "auto"
+        set(value) {
+            val clean = value.trim().lowercase(Locale.ROOT)
+            if (clean in setOf("auto", "kids", "tablet", "tv")) {
+                prefs.edit().putString(KEY_APP_MODE, clean).apply()
+                notifyListeners()
+            }
+        }
+
     var timerEnabled: Boolean
         get() = prefs.getBoolean(KEY_TIMER_ENABLED, true)
         set(value) {
@@ -298,6 +309,7 @@ class FilterConfigRepository(context: Context) {
 
     fun toPortalStatusJson(): JSONObject {
         val obj = JSONObject()
+        obj.put("appMode", appMode)
         obj.put("hideShorts", hideShorts)
         obj.put("blockCensoredCaptions", blockCensoredCaptions)
         obj.put("timerEnabled", timerEnabled)
@@ -344,5 +356,6 @@ class FilterConfigRepository(context: Context) {
         private const val KEY_TITLE_KEYWORDS = "title_keywords"
         private const val KEY_TRANSCRIPT_PHRASES = "transcript_phrases"
         private const val KEY_BLOCKED_CHANNELS = "blocked_channels"
+        private const val KEY_APP_MODE = "app_mode"
     }
 }

@@ -219,6 +219,9 @@ class LocalPortalServer(
                         if (payload.has("newPin")) {
                             repository.parentPin = payload.getString("newPin")
                         }
+                        if (payload.has("appMode")) {
+                            repository.appMode = payload.getString("appMode")
+                        }
                         val ok = JSONObject().put("ok", true).toString()
                         sendResponse(out, 200, "application/json; charset=utf-8", ok)
                     }

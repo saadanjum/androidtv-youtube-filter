@@ -63,6 +63,7 @@ class MainActivity : Activity() {
     private var customVideoView: View? = null
     private var customVideoCallback: WebChromeClient.CustomViewCallback? = null
     private var isTvDevice: Boolean = true
+    private var activeEffectiveMode: String = "tv"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enteredPin = StringBuilder()
@@ -70,7 +71,12 @@ class MainActivity : Activity() {
 
     private val configListener: () -> Unit = {
         mainHandler.post {
-            pushConfigToWebView()
+            val desiredMode = resolveEffectiveMode()
+            if (desiredMode != activeEffectiveMode) {
+                applyModeAndReload(desiredMode)
+            } else {
+                pushConfigToWebView()
+            }
             evaluateTimerOverlayState()
         }
     }
@@ -91,18 +97,13 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isTvDevice = isAndroidTvDevice()
-        if (isTvDevice) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-            hideSystemBars()
-        } else {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            showSystemBars()
-        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ensureMicrophonePermission()
 
         repository = FilterConfigRepository(applicationContext)
         repository.addListener(configListener)
+        activeEffectiveMode = resolveEffectiveMode()
+        applyWindowModeChrome(activeEffectiveMode)
 
         filterEngineScript = assets.open("filter_engine.js").bufferedReader().use { it.readText() }
 
@@ -121,6 +122,45 @@ class MainActivity : Activity() {
 
         showPortalBannerBriefly()
         mainHandler.postDelayed(timerTickRunnable, 1000L)
+    }
+
+    private fun resolveEffectiveMode(): String {
+        return when (repository.appMode) {
+            "tv" -> "tv"
+            "kids" -> "kids"
+            "tablet" -> "tablet"
+            else -> if (isTvDevice) "tv" else "tablet"
+        }
+    }
+
+    private fun startUrlForMode(mode: String): String {
+        return when (mode) {
+            "tv" -> TV_START_URL
+            "kids" -> KIDS_START_URL
+            else -> TABLET_START_URL
+        }
+    }
+
+    private fun applyWindowModeChrome(mode: String) {
+        if (mode == "tv" || isTvDevice) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            hideSystemBars()
+        } else {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            showSystemBars()
+        }
+    }
+
+    private fun applyModeAndReload(mode: String) {
+        activeEffectiveMode = mode
+        exitFullscreenVideoIfActive()
+        applyWindowModeChrome(mode)
+        val useTvUa = (mode == "tv")
+        webView.isVerticalScrollBarEnabled = !useTvUa
+        webView.overScrollMode = if (useTvUa) View.OVER_SCROLL_NEVER else View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        webView.settings.userAgentString = if (useTvUa) SMART_TV_USER_AGENT else TABLET_CHROME_USER_AGENT
+        webView.loadUrl(startUrlForMode(mode))
+        webView.requestFocus()
     }
 
     private fun isAndroidTvDevice(): Boolean {
@@ -162,7 +202,7 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && (isTvDevice || customVideoView != null)) {
+        if (hasFocus && (activeEffectiveMode == "tv" || isTvDevice || customVideoView != null)) {
             hideSystemBars()
         }
     }
@@ -225,9 +265,9 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             isFocusable = true
             isFocusableInTouchMode = true
-            isVerticalScrollBarEnabled = !isTvDevice
+            isVerticalScrollBarEnabled = activeEffectiveMode != "tv"
             isHorizontalScrollBarEnabled = false
-            overScrollMode = if (isTvDevice) View.OVER_SCROLL_NEVER else View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            overScrollMode = if (activeEffectiveMode == "tv") View.OVER_SCROLL_NEVER else View.OVER_SCROLL_IF_CONTENT_SCROLLS
         }
 
         val cookieManager = CookieManager.getInstance()
@@ -249,15 +289,15 @@ class MainActivity : Activity() {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-            // Android TV -> Cobalt Smart TV UA; Tablet/Phone -> Chrome Tablet UA for native smooth touch scrolling
-            userAgentString = if (isTvDevice) SMART_TV_USER_AGENT else TABLET_CHROME_USER_AGENT
+            // TV Mode -> Cobalt Smart TV UA; Tablet/Kids Mode -> Chrome Tablet UA for native smooth touch scrolling
+            userAgentString = if (activeEffectiveMode == "tv") SMART_TV_USER_AGENT else TABLET_CHROME_USER_AGENT
         }
 
         val bridge = FilterJsBridge(
             context = this,
             repository = repository,
             onTranscriptViolation = { _, _ ->
-                if (isTvDevice) {
+                if (activeEffectiveMode == "tv") {
                     // Trigger a Back key event to ensure YouTube TV exits the blocked video player
                     webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
                     webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
@@ -266,7 +306,7 @@ class MainActivity : Activity() {
                     if (webView.canGoBack()) {
                         webView.goBack()
                     } else {
-                        webView.loadUrl(TABLET_START_URL)
+                        webView.loadUrl(startUrlForMode(activeEffectiveMode))
                     }
                 }
             },
@@ -289,7 +329,12 @@ class MainActivity : Activity() {
             WebViewCompat.addDocumentStartJavaScript(
                 webView,
                 filterEngineScript,
-                setOf("https://*.youtube.com", "https://youtube.com")
+                setOf(
+                    "https://*.youtube.com",
+                    "https://youtube.com",
+                    "https://*.youtubekids.com",
+                    "https://youtubekids.com"
+                )
             )
         }
 
@@ -314,7 +359,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                if (url != null && url.contains("youtube.com")) {
+                if (url != null && (url.contains("youtube.com") || url.contains("youtubekids.com"))) {
                     view?.evaluateJavascript(filterEngineScript, null)
                     pushConfigToWebView()
                 }
@@ -322,7 +367,7 @@ class MainActivity : Activity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (url != null && url.contains("youtube.com")) {
+                if (url != null && (url.contains("youtube.com") || url.contains("youtubekids.com"))) {
                     view?.evaluateJavascript(filterEngineScript, null)
                     pushConfigToWebView()
                 }
@@ -377,7 +422,7 @@ class MainActivity : Activity() {
         }
 
         rootLayout.addView(webView)
-        webView.loadUrl(if (isTvDevice) TV_START_URL else TABLET_START_URL)
+        webView.loadUrl(startUrlForMode(activeEffectiveMode))
         webView.requestFocus()
     }
 
@@ -712,8 +757,8 @@ class MainActivity : Activity() {
             return true
         }
 
-        // Map Android TV Back button to Escape key inside YouTube TV SPA (tablets use onBackPressed)
-        if (isTvDevice && event.keyCode == KeyEvent.KEYCODE_BACK) {
+        // Map Android TV Back button to Escape key inside YouTube TV SPA (tablet/kids modes use onBackPressed)
+        if (activeEffectiveMode == "tv" && event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
                 webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
@@ -919,6 +964,7 @@ class MainActivity : Activity() {
         private const val REQ_VOICE_SPEECH = 1002
         private const val TV_START_URL = "https://www.youtube.com/tv"
         private const val TABLET_START_URL = "https://m.youtube.com"
+        private const val KIDS_START_URL = "https://www.youtubekids.com"
         // Sony Bravia / Android TV Cobalt User-Agent so YouTube TV enables 1080p/4K + on-screen Microphone Voice Search
         private const val SMART_TV_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 9; BRAVIA 4K GB) Cobalt/23.lts.2.309559-gold (unlike Gecko) v8/8.8.278.8-jit gles Starboard/14, Sony_TV_BRAVIA-4K-GB_2023/9 (Sony, BRAVIA 4K GB)"

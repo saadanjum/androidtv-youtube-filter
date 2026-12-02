@@ -239,9 +239,20 @@
     }
   };
 
+  function isYouTubeTvPage() {
+    try {
+      return (
+        window.location.hostname.includes('youtube.com') &&
+        window.location.pathname.startsWith('/tv')
+      );
+    } catch (_) {
+      return true;
+    }
+  }
+
   // Normalize 1080p Android TV WebView viewport & prevent post-login scroll/offset cut-offs
   function enforceTvViewportFit() {
-    if (isWatchScreen()) return;
+    if (!isYouTubeTvPage() || isWatchScreen()) return;
     try {
       // 1. Ensure viewport meta matches device-width 1.0 without user-scalable shifts
       let vp = document.querySelector('meta[name="viewport"]');
@@ -1049,6 +1060,238 @@
   }
 
   setInterval(sweepLiveDomShelvesAndTiles, 2500);
+
+  // Touch-to-DPAD Swipe Scroller for Android Tablets (e.g., Galaxy Tab S6 Lite)
+  // Translates vertical & horizontal finger drags/flicks on youtube.com/tv into native DPAD arrow steps,
+  // while leaving normal taps and non-TV login pages (accounts.google.com) 100% untouched.
+  (function setupTabletTouchScroll() {
+    let tracking = false;
+    let hasDragged = false;
+    let axis = null; // 'x' | 'y'
+    let startX = 0;
+    let startY = 0;
+    let lastStepX = 0;
+    let lastStepY = 0;
+    let prevMoveX = 0;
+    let prevMoveY = 0;
+    let prevMoveTime = 0;
+    let velocityX = 0;
+    let velocityY = 0;
+    let lastDragEndTime = 0;
+    let momentumTimers = [];
+
+    function cancelMomentum() {
+      while (momentumTimers.length > 0) {
+        clearTimeout(momentumTimers.pop());
+      }
+    }
+
+    function sendDpad(direction) {
+      try {
+        if (window.YouTubeMixBridge && window.YouTubeMixBridge.sendDpadKey) {
+          window.YouTubeMixBridge.sendDpadKey(direction);
+          return;
+        }
+      } catch (_) {}
+
+      // Fallback synthetic KeyboardEvent if native bridge method is absent
+      const map = {
+        UP: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+        DOWN: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+        LEFT: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+        RIGHT: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 }
+      };
+      const info = map[direction];
+      if (!info) return;
+      const target = document.activeElement || document.body || document;
+      ['keydown', 'keyup'].forEach((type) => {
+        const ev = new KeyboardEvent(type, {
+          key: info.key,
+          code: info.code,
+          keyCode: info.keyCode,
+          which: info.keyCode,
+          bubbles: true,
+          cancelable: true
+        });
+        target.dispatchEvent(ev);
+      });
+    }
+
+    function focusTileAt(x, y) {
+      try {
+        const el = document.elementFromPoint(x, y);
+        if (!el) return false;
+        const target = el.closest(
+          'ytlr-tile-renderer, ytlr-pivot-button-renderer, ytlr-guide-entry-renderer, ytlr-chip-cloud-chip-renderer, ytlr-button-renderer'
+        );
+        if (!target) return false;
+        const opts = { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window };
+        target.dispatchEvent(new MouseEvent('mouseover', opts));
+        target.dispatchEvent(new MouseEvent('mousemove', opts));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    window.addEventListener(
+      'touchstart',
+      (e) => {
+        if (!isYouTubeTvPage()) return;
+        cancelMomentum();
+        if (!e.touches || e.touches.length !== 1) {
+          tracking = false;
+          return;
+        }
+        const t = e.touches[0];
+        tracking = true;
+        hasDragged = false;
+        axis = null;
+        startX = t.clientX;
+        startY = t.clientY;
+        lastStepX = startX;
+        lastStepY = startY;
+        prevMoveX = startX;
+        prevMoveY = startY;
+        prevMoveTime = Date.now();
+        velocityX = 0;
+        velocityY = 0;
+      },
+      { capture: true, passive: true }
+    );
+
+    window.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!tracking || !isYouTubeTvPage()) return;
+        if (!e.touches || e.touches.length !== 1) {
+          tracking = false;
+          return;
+        }
+        const t = e.touches[0];
+        const curX = t.clientX;
+        const curY = t.clientY;
+        const now = Date.now();
+        const dt = now - prevMoveTime;
+        if (dt > 0) {
+          velocityX = (curX - prevMoveX) / dt;
+          velocityY = (curY - prevMoveY) / dt;
+        }
+        prevMoveX = curX;
+        prevMoveY = curY;
+        prevMoveTime = now;
+
+        const totalDx = curX - startX;
+        const totalDy = curY - startY;
+        const touchSlop = 18;
+
+        if (!hasDragged) {
+          if (Math.abs(totalDx) < touchSlop && Math.abs(totalDy) < touchSlop) {
+            return;
+          }
+          hasDragged = true;
+          axis = Math.abs(totalDx) > Math.abs(totalDy) ? 'x' : 'y';
+
+          // Prevent accidental click/scroll once drag is locked
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+
+          if (axis === 'x') {
+            // Focus the touched shelf/tile before stepping horizontally so swiping row 2 scrolls row 2
+            const focused = focusTileAt(startX, startY);
+            const firstDir = totalDx < 0 ? 'RIGHT' : 'LEFT';
+            lastStepX = curX;
+            if (focused) {
+              const timerId = setTimeout(() => sendDpad(firstDir), 28);
+              momentumTimers.push(timerId);
+            } else {
+              sendDpad(firstDir);
+            }
+          } else {
+            const firstDir = totalDy < 0 ? 'DOWN' : 'UP';
+            lastStepY = curY;
+            sendDpad(firstDir);
+          }
+          return;
+        }
+
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+
+        if (axis === 'x') {
+          const stepX = Math.max(70, Math.min(130, Math.round(window.innerWidth * 0.1)));
+          const deltaX = curX - lastStepX;
+          if (Math.abs(deltaX) >= stepX) {
+            sendDpad(deltaX < 0 ? 'RIGHT' : 'LEFT');
+            lastStepX = curX;
+          }
+        } else if (axis === 'y') {
+          const stepY = Math.max(65, Math.min(120, Math.round(window.innerHeight * 0.13)));
+          const deltaY = curY - lastStepY;
+          if (Math.abs(deltaY) >= stepY) {
+            sendDpad(deltaY < 0 ? 'DOWN' : 'UP');
+            lastStepY = curY;
+          }
+        }
+      },
+      { capture: true, passive: false }
+    );
+
+    window.addEventListener(
+      'touchend',
+      (e) => {
+        if (!tracking) return;
+        tracking = false;
+
+        if (hasDragged) {
+          lastDragEndTime = Date.now();
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+
+          // Smooth flick momentum (1–2 extra steps on fast swipes)
+          if (axis === 'x' && Math.abs(velocityX) > 0.7) {
+            const dir = velocityX < 0 ? 'RIGHT' : 'LEFT';
+            const extraSteps = Math.abs(velocityX) > 1.4 ? 2 : 1;
+            for (let i = 1; i <= extraSteps; i++) {
+              momentumTimers.push(setTimeout(() => sendDpad(dir), i * 110));
+            }
+          } else if (axis === 'y' && Math.abs(velocityY) > 0.7) {
+            const dir = velocityY < 0 ? 'DOWN' : 'UP';
+            const extraSteps = Math.abs(velocityY) > 1.4 ? 2 : 1;
+            for (let i = 1; i <= extraSteps; i++) {
+              momentumTimers.push(setTimeout(() => sendDpad(dir), i * 120));
+            }
+          }
+        }
+        hasDragged = false;
+        axis = null;
+      },
+      { capture: true, passive: false }
+    );
+
+    window.addEventListener(
+      'touchcancel',
+      () => {
+        tracking = false;
+        hasDragged = false;
+        axis = null;
+        cancelMomentum();
+      },
+      { capture: true, passive: true }
+    );
+
+    // Block any residual synthetic click right after a swipe ends so swiping never accidentally opens a video
+    window.addEventListener(
+      'click',
+      (e) => {
+        if (Date.now() - lastDragEndTime < 280) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      { capture: true }
+    );
+  })();
 
   console.log('[YouTubeMix] Content Filter & Transcript Scanner active.');
 })();

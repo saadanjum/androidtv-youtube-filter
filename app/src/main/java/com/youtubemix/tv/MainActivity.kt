@@ -209,6 +209,9 @@ class MainActivity : Activity() {
             },
             onStopVoiceSearch = {
                 stopNativeVoiceRecognizer()
+            },
+            onSendDpadKey = { direction ->
+                dispatchDpadKey(direction)
             }
         )
         webView.addJavascriptInterface(bridge, "YouTubeMixBridge")
@@ -602,6 +605,38 @@ class MainActivity : Activity() {
         }
 
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun dispatchDpadKey(direction: String) {
+        val keyCode = when (direction.uppercase(Locale.ROOT)) {
+            "UP" -> KeyEvent.KEYCODE_DPAD_UP
+            "DOWN" -> KeyEvent.KEYCODE_DPAD_DOWN
+            "LEFT" -> KeyEvent.KEYCODE_DPAD_LEFT
+            "RIGHT" -> KeyEvent.KEYCODE_DPAD_RIGHT
+            else -> return
+        }
+        if (!webView.hasFocus()) {
+            webView.requestFocus()
+        }
+        webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (timerLockOverlay.visibility == View.VISIBLE) {
+            return
+        }
+        val currentUrl = webView.url ?: ""
+        if (currentUrl.contains("youtube.com/tv")) {
+            webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
+            webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
+        } else if (webView.canGoBack()) {
+            webView.goBack()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
     }
 
     @Suppress("DEPRECATION")

@@ -12,7 +12,8 @@ class FilterJsBridge(
     private val onTranscriptViolation: (videoTitle: String, matchedPhrase: String) -> Unit,
     private val onExitApp: () -> Unit,
     private val onStartVoiceSearch: () -> Unit,
-    private val onStopVoiceSearch: () -> Unit
+    private val onStopVoiceSearch: () -> Unit,
+    private val onSendDpadKey: (direction: String) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -62,6 +63,13 @@ class FilterJsBridge(
     fun stopNativeVoiceSearch() {
         mainHandler.post {
             onStopVoiceSearch()
+        }
+    }
+
+    @JavascriptInterface
+    fun sendDpadKey(direction: String) {
+        mainHandler.post {
+            onSendDpadKey(direction)
         }
     }
 }

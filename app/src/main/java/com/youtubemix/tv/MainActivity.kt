@@ -3,8 +3,12 @@ package com.youtubemix.tv
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.UiModeManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -23,6 +27,7 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -43,6 +48,7 @@ class MainActivity : Activity() {
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var webView: WebView
+    private lateinit var fullscreenVideoContainer: FrameLayout
     private lateinit var timerLockOverlay: FrameLayout
     private lateinit var portalInfoBanner: TextView
     private lateinit var pinDotsView: TextView
@@ -54,6 +60,9 @@ class MainActivity : Activity() {
     private var portalServer: LocalPortalServer? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var customVideoView: View? = null
+    private var customVideoCallback: WebChromeClient.CustomViewCallback? = null
+    private var isTvDevice: Boolean = true
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enteredPin = StringBuilder()
@@ -81,8 +90,15 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isTvDevice = isAndroidTvDevice()
+        if (isTvDevice) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            hideSystemBars()
+        } else {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            showSystemBars()
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        hideSystemBars()
         ensureMicrophonePermission()
 
         repository = FilterConfigRepository(applicationContext)
@@ -95,6 +111,7 @@ class MainActivity : Activity() {
         }
 
         setupWebView()
+        setupFullscreenVideoContainer()
         setupPortalInfoBanner()
         setupTimerLockOverlay()
 
@@ -104,6 +121,14 @@ class MainActivity : Activity() {
 
         showPortalBannerBriefly()
         mainHandler.postDelayed(timerTickRunnable, 1000L)
+    }
+
+    private fun isAndroidTvDevice(): Boolean {
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val isTvMode = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val hasTouchscreen = packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        return isTvMode || (hasLeanback && !hasTouchscreen)
     }
 
     private fun ensureMicrophonePermission(): Boolean {
@@ -137,7 +162,7 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        if (hasFocus && (isTvDevice || customVideoView != null)) {
             hideSystemBars()
         }
     }
@@ -154,6 +179,42 @@ class MainActivity : Activity() {
             )
     }
 
+    @Suppress("DEPRECATION")
+    private fun showSystemBars() {
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+    }
+
+    private fun setupFullscreenVideoContainer() {
+        fullscreenVideoContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootLayout.addView(fullscreenVideoContainer)
+    }
+
+    private fun exitFullscreenVideoIfActive(): Boolean {
+        if (customVideoView != null) {
+            customVideoCallback?.onCustomViewHidden()
+            hideCustomVideoView()
+            return true
+        }
+        return false
+    }
+
+    private fun hideCustomVideoView() {
+        customVideoView?.let { fullscreenVideoContainer.removeView(it) }
+        customVideoView = null
+        customVideoCallback = null
+        fullscreenVideoContainer.visibility = View.GONE
+        if (!isTvDevice) {
+            showSystemBars()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         webView = WebView(this).apply {
@@ -164,9 +225,9 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             isFocusable = true
             isFocusableInTouchMode = true
-            isVerticalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = !isTvDevice
             isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
+            overScrollMode = if (isTvDevice) View.OVER_SCROLL_NEVER else View.OVER_SCROLL_IF_CONTENT_SCROLLS
         }
 
         val cookieManager = CookieManager.getInstance()
@@ -182,24 +243,32 @@ class MainActivity : Activity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
             setRenderPriority(WebSettings.RenderPriority.HIGH)
-            // Essential for 1080p TV WebView scaling
             useWideViewPort = true
             loadWithOverviewMode = true
             textZoom = 100
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-            // Certified Android TV Cobalt User-Agent so YouTube enables the in-app Voice Search Mic icon
-            userAgentString = SMART_TV_USER_AGENT
+            // Android TV -> Cobalt Smart TV UA; Tablet/Phone -> Chrome Tablet UA for native smooth touch scrolling
+            userAgentString = if (isTvDevice) SMART_TV_USER_AGENT else TABLET_CHROME_USER_AGENT
         }
 
         val bridge = FilterJsBridge(
             context = this,
             repository = repository,
             onTranscriptViolation = { _, _ ->
-                // Trigger a Back key event to ensure YouTube TV exits the blocked video player
-                webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
-                webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
+                if (isTvDevice) {
+                    // Trigger a Back key event to ensure YouTube TV exits the blocked video player
+                    webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
+                    webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
+                } else {
+                    exitFullscreenVideoIfActive()
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        webView.loadUrl(TABLET_START_URL)
+                    }
+                }
             },
             onExitApp = {
                 finish()
@@ -225,16 +294,38 @@ class MainActivity : Activity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                val lower = url.lowercase(Locale.ROOT)
+                // Prevent "Open in YouTube App" / Play Store escapes on tablets
+                if (lower.startsWith("intent:") ||
+                    lower.startsWith("vnd.youtube:") ||
+                    lower.startsWith("market:") ||
+                    lower.contains("play.google.com/store")
+                ) {
+                    return true
+                }
+                if (repository.hideShorts && lower.contains("youtube.com/shorts")) {
+                    Toast.makeText(this@MainActivity, "YouTube Shorts are hidden by parent settings.", Toast.LENGTH_SHORT).show()
+                    return true
+                }
+                return false
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                view?.evaluateJavascript(filterEngineScript, null)
-                pushConfigToWebView()
+                if (url != null && url.contains("youtube.com")) {
+                    view?.evaluateJavascript(filterEngineScript, null)
+                    pushConfigToWebView()
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                view?.evaluateJavascript(filterEngineScript, null)
-                pushConfigToWebView()
+                if (url != null && url.contains("youtube.com")) {
+                    view?.evaluateJavascript(filterEngineScript, null)
+                    pushConfigToWebView()
+                }
                 CookieManager.getInstance().flush()
             }
         }
@@ -256,6 +347,29 @@ class MainActivity : Activity() {
                 }
             }
 
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) return
+                if (customVideoView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customVideoView = view
+                customVideoCallback = callback
+                fullscreenVideoContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                fullscreenVideoContainer.visibility = View.VISIBLE
+                hideSystemBars()
+            }
+
+            override fun onHideCustomView() {
+                hideCustomVideoView()
+            }
+
             override fun onCloseWindow(window: WebView?) {
                 super.onCloseWindow(window)
                 finish()
@@ -263,7 +377,7 @@ class MainActivity : Activity() {
         }
 
         rootLayout.addView(webView)
-        webView.loadUrl("https://www.youtube.com/tv")
+        webView.loadUrl(if (isTvDevice) TV_START_URL else TABLET_START_URL)
         webView.requestFocus()
     }
 
@@ -286,6 +400,9 @@ class MainActivity : Activity() {
             ).apply {
                 topMargin = 32
                 rightMargin = 32
+            }
+            setOnClickListener {
+                visibility = View.GONE
             }
         }
         rootLayout.addView(portalInfoBanner)
@@ -595,8 +712,8 @@ class MainActivity : Activity() {
             return true
         }
 
-        // Map Android TV Back button to Escape key inside YouTube TV SPA
-        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+        // Map Android TV Back button to Escape key inside YouTube TV SPA (tablets use onBackPressed)
+        if (isTvDevice && event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
                 webView.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
@@ -625,6 +742,9 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (timerLockOverlay.visibility == View.VISIBLE) {
+            return
+        }
+        if (exitFullscreenVideoIfActive()) {
             return
         }
         val currentUrl = webView.url ?: ""
@@ -797,8 +917,13 @@ class MainActivity : Activity() {
         private const val PORTAL_PORT = 8080
         private const val REQ_RECORD_AUDIO = 1001
         private const val REQ_VOICE_SPEECH = 1002
+        private const val TV_START_URL = "https://www.youtube.com/tv"
+        private const val TABLET_START_URL = "https://m.youtube.com"
         // Sony Bravia / Android TV Cobalt User-Agent so YouTube TV enables 1080p/4K + on-screen Microphone Voice Search
         private const val SMART_TV_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 9; BRAVIA 4K GB) Cobalt/23.lts.2.309559-gold (unlike Gecko) v8/8.8.278.8-jit gles Starboard/14, Sony_TV_BRAVIA-4K-GB_2023/9 (Sony, BRAVIA 4K GB)"
+        // Clean Android Chrome Tablet User-Agent (no '; wv)' so Google Sign-In works & m.youtube.com serves responsive tablet touch UI)
+        private const val TABLET_CHROME_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 13; SM-P613) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Safari/537.36"
     }
 }

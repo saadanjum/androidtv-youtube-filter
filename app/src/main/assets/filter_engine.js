@@ -1,10 +1,32 @@
 /**
  * YouTube Mix — Real-Time InnerTube JSON Sanitizer & Transcript Scanner
- * Injected into https://www.youtube.com/tv
+ * Supports both Android TV (https://www.youtube.com/tv) and Tablet Mode (https://m.youtube.com)
  */
 (function () {
   if (window.__YOUTUBE_MIX_INJECTED__) return;
   window.__YOUTUBE_MIX_INJECTED__ = true;
+
+  function isYouTubeTvPage() {
+    try {
+      return (
+        window.location.hostname.includes('youtube.com') &&
+        window.location.pathname.startsWith('/tv')
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isMobileYouTubePage() {
+    try {
+      return (
+        window.location.hostname.includes('youtube.com') &&
+        !window.location.pathname.startsWith('/tv')
+      );
+    } catch (_) {
+      return false;
+    }
+  }
 
   // Hook window.close() so when YouTube TV's "Exit" dialog or root Back button is triggered, the native Android TV app exits cleanly
   const originalWindowClose = window.close.bind(window);
@@ -18,12 +40,10 @@
     originalWindowClose();
   };
 
-  // 1. Advertise a virtual microphone in enumerateDevices() so YouTube TV shows the Mic button.
-  // 2. Return a silent WebAudio MediaStream in getUserMedia() so WebView NEVER locks the hardware mic!
-  // 3. When MediaRecorder.start() is called (Mic turns RED), trigger Android TV's background SpeechRecognizer
-  //    (which plays the standard Android TV "Beep" and listens to the Bluetooth remote mic with ZERO extra popups).
-  try {
-    if (navigator.mediaDevices) {
+  // Android TV Cobalt Virtual Microphone Bridge (only needed on youtube.com/tv; tablets use native keyboard/mic)
+  if (isYouTubeTvPage()) {
+    try {
+      if (navigator.mediaDevices) {
       if (navigator.mediaDevices.enumerateDevices) {
         const origEnumerate = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
         navigator.mediaDevices.enumerateDevices = async function () {
@@ -150,6 +170,7 @@
   } catch (e) {
     console.warn('[YouTubeMix] Audio bridge error:', e);
   }
+  } // end if (isYouTubeTvPage())
 
   // Called by MainActivity when background SpeechRecognizer finishes recognizing speech from the TV remote
   window.__onNativeVoiceEnded = function () {
@@ -182,31 +203,34 @@
 
   function isWatchScreen() {
     const hash = window.location.hash || '';
+    const pathname = window.location.pathname || '';
     const href = window.location.href || '';
-    return hash.includes('/watch') || href.includes('/watch?');
+    return hash.includes('/watch') || pathname.startsWith('/watch') || href.includes('/watch?');
   }
 
-  // Force hardware-decoded 1080p30 H.264 (avc1) in MediaSource Extensions
-  // Rejects VP9/AV1 video codecs and 60fps streams which cause GPU texture compositing stutters in Android TV WebView
+  // Force hardware-decoded <=1080p streams in MediaSource Extensions
+  // On Android TV: enforces H.264 (avc1) <=30fps <=1080p to eliminate WebView GPU texture stutter.
+  // On Tablets: rejects software-heavy AV1 (av01) and >1080p for smooth battery-friendly playback.
   try {
     if (window.MediaSource && typeof window.MediaSource.isTypeSupported === 'function') {
       const origIsTypeSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
       window.MediaSource.isTypeSupported = function (mimeType) {
         if (typeof mimeType === 'string') {
           const lower = mimeType.toLowerCase();
-          // For video streams, only allow H.264 (avc1) — reject VP9 and AV1 so Android TV uses its dedicated hardware AVC decoder
-          if (
-            lower.startsWith('video/') &&
-            (lower.includes('av01') || lower.includes('vp9') || lower.includes('vp09'))
-          ) {
-            return false;
+          if (lower.startsWith('video/')) {
+            if (lower.includes('av01') || lower.includes('vp09.02') || lower.includes('vp9.2')) {
+              return false;
+            }
+            if (isYouTubeTvPage() && (lower.includes('vp9') || lower.includes('vp09'))) {
+              return false;
+            }
           }
-          // Reject >30fps (e.g. 60fps) streams which stutter when composited with WebView UI overlays
-          const fpsMatch = lower.match(/framerate=(\d+)/);
-          if (fpsMatch && parseInt(fpsMatch[1], 10) > 30) {
-            return false;
+          if (isYouTubeTvPage()) {
+            const fpsMatch = lower.match(/framerate=(\d+)/);
+            if (fpsMatch && parseInt(fpsMatch[1], 10) > 30) {
+              return false;
+            }
           }
-          // Block >1080p (4K / 1440p) streams on 1080p WebView
           const heightMatch = lower.match(/height=(\d+)/);
           if (heightMatch && parseInt(heightMatch[1], 10) > 1080) {
             return false;
@@ -234,23 +258,49 @@
     } else {
       currentConfig = loadConfig();
     }
+    applyMobileTabletStyles();
     if (!isWatchScreen()) {
       sweepLiveDomShelvesAndTiles();
     }
   };
 
-  function isYouTubeTvPage() {
+  // Clean up "Open in YouTube App" upsells & Shorts UI chrome on Tablet Mode (m.youtube.com)
+  function applyMobileTabletStyles() {
+    if (!isMobileYouTubePage()) return;
     try {
-      return (
-        window.location.hostname.includes('youtube.com') &&
-        window.location.pathname.startsWith('/tv')
-      );
-    } catch (_) {
-      return true;
-    }
+      const cfg = currentConfig || loadConfig();
+      if (!document.head) return;
+      let style = document.getElementById('ytmix-mobile-fix');
+      if (!style) {
+        style = document.createElement('style');
+        style.id = 'ytmix-mobile-fix';
+        document.head.appendChild(style);
+      }
+      style.textContent = `
+        ytm-app-promo-banner,
+        ytm-mealbar-promo-renderer,
+        .open-app-button,
+        a[href^="intent://"],
+        a[href^="vnd.youtube:"] {
+          display: none !important;
+        }
+        ${
+          cfg.hideShorts
+            ? `
+        ytm-reel-shelf-renderer,
+        ytm-shorts-lockup-view-model,
+        ytm-pivot-bar-item-renderer:has(.pivot-shorts),
+        a[href^="/shorts"] {
+          display: none !important;
+        }
+        `
+            : ''
+        }
+      `;
+    } catch (_) {}
   }
 
-  // Normalize 1080p Android TV WebView viewport & prevent post-login scroll/offset cut-offs
+  // Normalize 1080p Android TV WebView viewport & prevent post-login scroll/offset cut-offs (TV Mode ONLY)
   function enforceTvViewportFit() {
     if (!isYouTubeTvPage() || isWatchScreen()) return;
     try {
@@ -297,12 +347,19 @@
     } catch (_) {}
   }
 
-  document.addEventListener('DOMContentLoaded', enforceTvViewportFit);
-  window.addEventListener('load', enforceTvViewportFit);
+  document.addEventListener('DOMContentLoaded', () => {
+    enforceTvViewportFit();
+    applyMobileTabletStyles();
+  });
+  window.addEventListener('load', () => {
+    enforceTvViewportFit();
+    applyMobileTabletStyles();
+    if (!isWatchScreen()) sweepLiveDomShelvesAndTiles();
+  });
   window.addEventListener('resize', enforceTvViewportFit);
   window.addEventListener('hashchange', enforceTvViewportFit);
   window.addEventListener('scroll', () => {
-    if (window.scrollX !== 0 || window.scrollY !== 0) {
+    if (isYouTubeTvPage() && (window.scrollX !== 0 || window.scrollY !== 0)) {
       window.scrollTo(0, 0);
     }
   });
@@ -321,31 +378,57 @@
     return '';
   }
 
-  // Extract metadata from any video renderer node (tileRenderer, videoRenderer, compactVideoRenderer, etc.)
+  // Extract metadata from any video renderer node (TV tileRenderer + Mobile/Tablet videoWithContextRenderer, richItemRenderer, lockupViewModel, etc.)
   function inspectVideoNode(item) {
     if (!item || typeof item !== 'object') return null;
 
+    // Unwrap richItemRenderer (used heavily on m.youtube.com & desktop Home feeds)
+    const unwrapped =
+      (item.richItemRenderer && item.richItemRenderer.content) || item;
+
     const renderer =
-      item.tileRenderer ||
-      item.videoRenderer ||
-      item.compactVideoRenderer ||
-      item.gridVideoRenderer ||
-      item.reelItemRenderer ||
-      item.shortsLockupViewModel ||
-      (item.content && item.content.tileRenderer) ||
+      unwrapped.tileRenderer ||
+      unwrapped.videoWithContextRenderer ||
+      unwrapped.videoRenderer ||
+      unwrapped.compactVideoRenderer ||
+      unwrapped.gridVideoRenderer ||
+      unwrapped.watchCardCompactVideoRenderer ||
+      unwrapped.watchCardHeroVideoRenderer ||
+      unwrapped.lockupViewModel ||
+      unwrapped.reelItemRenderer ||
+      unwrapped.shortsLockupViewModel ||
+      unwrapped.shortsLockupViewModelV2 ||
+      (unwrapped.content && unwrapped.content.tileRenderer) ||
       null;
 
     if (!renderer) return null;
 
     // Immediate Shorts lockup check
-    if (item.reelItemRenderer || item.shortsLockupViewModel) {
+    if (
+      unwrapped.reelItemRenderer ||
+      unwrapped.shortsLockupViewModel ||
+      unwrapped.shortsLockupViewModelV2 ||
+      renderer.contentType === 'LOCKUP_CONTENT_TYPE_SHORTS'
+    ) {
       return {
         isShorts: true,
-        videoId: '',
-        title: extractText(renderer.headline || renderer.title) || 'YouTube Short',
+        videoId: renderer.videoId || renderer.contentId || '',
+        title:
+          extractText(renderer.headline || renderer.title) ||
+          (renderer.overlayMetadata &&
+            extractText(renderer.overlayMetadata.primaryText)) ||
+          'YouTube Short',
         channel: ''
       };
     }
+
+    const lockupMeta =
+      renderer.metadata && renderer.metadata.lockupMetadataViewModel;
+    const lockupRows =
+      lockupMeta &&
+      lockupMeta.metadata &&
+      lockupMeta.metadata.contentMetadataViewModel &&
+      lockupMeta.metadata.contentMetadataViewModel.metadataRows;
 
     const videoId =
       renderer.videoId ||
@@ -359,39 +442,60 @@
       (renderer.navigationEndpoint &&
         renderer.navigationEndpoint.watchEndpoint &&
         renderer.navigationEndpoint.watchEndpoint.videoId) ||
+      (renderer.navigationEndpoint &&
+        renderer.navigationEndpoint.reelWatchEndpoint &&
+        renderer.navigationEndpoint.reelWatchEndpoint.videoId) ||
       '';
 
     const meta = (renderer.metadata && renderer.metadata.tileMetadataRenderer) || renderer;
 
     const title =
       extractText(meta.title) ||
+      extractText(lockupMeta && lockupMeta.title) ||
       extractText(renderer.title) ||
       extractText(renderer.headline) ||
       '';
 
     const channel =
       extractText(meta.lines && meta.lines[0] && meta.lines[0].lineRenderer && meta.lines[0].lineRenderer.items && meta.lines[0].lineRenderer.items[0] && meta.lines[0].lineRenderer.items[0].lineItemRenderer && meta.lines[0].lineRenderer.items[0].lineItemRenderer.text) ||
+      extractText(
+        lockupRows &&
+          lockupRows[0] &&
+          lockupRows[0].metadataParts &&
+          lockupRows[0].metadataParts[0] &&
+          lockupRows[0].metadataParts[0].text
+      ) ||
       extractText(renderer.shortBylineText) ||
       extractText(renderer.longBylineText) ||
       extractText(renderer.ownerText) ||
+      extractText(renderer.byline) ||
       '';
 
     const a11yLabel =
       (renderer.accessibility &&
         renderer.accessibility.accessibilityData &&
         renderer.accessibility.accessibilityData.label) ||
+      (renderer.headline &&
+        renderer.headline.accessibility &&
+        renderer.headline.accessibility.accessibilityData &&
+        renderer.headline.accessibility.accessibilityData.label) ||
       (meta.title &&
         meta.title.accessibility &&
         meta.title.accessibility.accessibilityData &&
         meta.title.accessibility.accessibilityData.label) ||
       '';
 
-    // Detect Shorts on TV (tileStyle, reelWatchEndpoint, #shorts in title/a11y)
+    // Detect Shorts on TV & Mobile (tileStyle, reelWatchEndpoint, #shorts in title/a11y)
     const isShorts = Boolean(
       renderer.style === 'TILE_STYLE_YTLR_SHORTS' ||
         renderer.tileStyle === 'TILE_STYLE_YTLR_SHORTS' ||
         (renderer.onSelectCommand && renderer.onSelectCommand.reelWatchEndpoint) ||
         (renderer.navigationEndpoint && renderer.navigationEndpoint.reelWatchEndpoint) ||
+        (renderer.rendererContext &&
+          renderer.rendererContext.commandContext &&
+          renderer.rendererContext.commandContext.onTap &&
+          renderer.rendererContext.commandContext.onTap.innertubeCommand &&
+          renderer.rendererContext.commandContext.onTap.innertubeCommand.reelWatchEndpoint) ||
         /\b#shorts\b/i.test(title) ||
         /\bshorts\b/i.test(a11yLabel)
     );
@@ -514,7 +618,7 @@
     scheduleJniReportFlush();
   }
 
-  // Extract header title from any YouTube TV shelf / row renderer
+  // Extract header title from any YouTube TV or Mobile shelf / row renderer
   function extractShelfTitle(shelfNode) {
     if (!shelfNode || typeof shelfNode !== 'object') return '';
     const shelf =
@@ -522,6 +626,12 @@
       shelfNode.richShelfRenderer ||
       shelfNode.reelShelfRenderer ||
       shelfNode.gridRenderer ||
+      shelfNode.gridShelfViewModel ||
+      (shelfNode.richSectionRenderer &&
+        shelfNode.richSectionRenderer.content &&
+        (shelfNode.richSectionRenderer.content.richShelfRenderer ||
+          shelfNode.richSectionRenderer.content.reelShelfRenderer ||
+          shelfNode.richSectionRenderer.content.gridShelfViewModel)) ||
       shelfNode;
 
     return (
@@ -538,20 +648,42 @@
           shelf.headerRenderer.shelfHeaderRenderer.avatarLockup.avatarLockupRenderer &&
           shelf.headerRenderer.shelfHeaderRenderer.avatarLockup.avatarLockupRenderer.title
       ) ||
+      extractText(
+        shelf.header &&
+          shelf.header.sectionHeaderViewModel &&
+          shelf.header.sectionHeaderViewModel.headline
+      ) ||
       extractText(shelf.header && shelf.header.gridHeaderRenderer && shelf.header.gridHeaderRenderer.title) ||
       ''
     ).trim();
   }
 
-  // Check if a shelf (row) should be removed entirely before or after sanitizing its children
+  // Check if a shelf (row) or Shorts bottom-nav pivot item should be removed
   function shouldRemoveShelf(elem, afterSanitizingChildren = false) {
     if (!elem || typeof elem !== 'object') return false;
     const cfg = currentConfig || loadConfig();
+
+    // Remove the Shorts bottom tab on m.youtube.com when hideShorts is enabled
+    if (cfg.hideShorts && elem.pivotBarItemRenderer) {
+      const p = elem.pivotBarItemRenderer;
+      const pTitle = extractText(p.title).toLowerCase().trim();
+      const pId = (p.pivotIdentifier || '').toLowerCase();
+      const browseId =
+        (p.navigationEndpoint &&
+          p.navigationEndpoint.browseEndpoint &&
+          p.navigationEndpoint.browseEndpoint.browseId) ||
+        '';
+      if (pId === 'feshorts' || browseId.toLowerCase() === 'feshorts' || pTitle === 'shorts') {
+        return true;
+      }
+    }
 
     const isShelfObject = Boolean(
       elem.shelfRenderer ||
         elem.richShelfRenderer ||
         elem.reelShelfRenderer ||
+        elem.richSectionRenderer ||
+        elem.gridShelfViewModel ||
         elem.itemSectionRenderer ||
         elem.gridRenderer
     );
@@ -561,7 +693,14 @@
     const headerLower = headerTitle.toLowerCase();
 
     // 1. Shorts shelf
-    if (cfg.hideShorts && (elem.reelShelfRenderer || /^shorts$/i.test(headerTitle))) {
+    if (
+      cfg.hideShorts &&
+      (elem.reelShelfRenderer ||
+        (elem.richSectionRenderer &&
+          elem.richSectionRenderer.content &&
+          elem.richSectionRenderer.content.reelShelfRenderer) ||
+        /^shorts$/i.test(headerTitle))
+    ) {
       return true;
     }
 
@@ -585,9 +724,19 @@
       }
     }
 
-    // 3. After sanitizing children: if the shelf's horizontal list/grid now has 0 items left, remove the whole shelf so no empty black placeholders remain!
+    // 3. After sanitizing children: if the shelf's horizontal list/grid/contents now has 0 items left, remove the whole shelf so no empty placeholders remain!
     if (afterSanitizingChildren) {
-      const shelf = elem.shelfRenderer || elem.richShelfRenderer || elem.gridRenderer || elem;
+      const shelf =
+        elem.shelfRenderer ||
+        elem.richShelfRenderer ||
+        elem.gridRenderer ||
+        elem.gridShelfViewModel ||
+        (elem.richSectionRenderer &&
+          elem.richSectionRenderer.content &&
+          (elem.richSectionRenderer.content.richShelfRenderer ||
+            elem.richSectionRenderer.content.gridShelfViewModel ||
+            elem.richSectionRenderer.content.reelShelfRenderer)) ||
+        elem;
       const horizontalItems =
         (shelf.content &&
           shelf.content.horizontalListRenderer &&
@@ -598,6 +747,7 @@
         (shelf.content &&
           shelf.content.expandedShelfContentsRenderer &&
           shelf.content.expandedShelfContentsRenderer.items) ||
+        shelf.contents ||
         shelf.items ||
         elem.contents;
 
@@ -715,7 +865,9 @@
 
     // Also hide the offending thumbnail tile on the browse/search grid so they don't even click it!
     try {
-      const tiles = document.querySelectorAll('ytlr-tile-renderer');
+      const tiles = document.querySelectorAll(
+        'ytlr-tile-renderer, ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-lockup-view-model'
+      );
       tiles.forEach((tile) => {
         const text = ((tile.textContent || '') + ' ' + (tile.getAttribute('aria-label') || '')).toLowerCase();
         if (videoTitle && text.includes(videoTitle.toLowerCase().slice(0, 25))) {
@@ -729,7 +881,7 @@
       return;
     }
 
-    // User actually clicked into the fullscreen video player (#/watch) — show toast and exit back to browse screen
+    // User actually clicked into the video player (#/watch or /watch) — show toast and exit back to browse screen
     if (window.YouTubeMixBridge && window.YouTubeMixBridge.notifyTranscriptBlocked) {
       try {
         window.YouTubeMixBridge.notifyTranscriptBlocked(
@@ -742,7 +894,7 @@
 
     setTimeout(() => {
       try {
-        if ((window.location.hash || '').includes('/watch')) {
+        if (isYouTubeTvPage() && (window.location.hash || '').includes('/watch')) {
           const escEvent = new KeyboardEvent('keydown', {
             key: 'Escape',
             code: 'Escape',
@@ -752,6 +904,12 @@
             cancelable: true
           });
           document.dispatchEvent(escEvent);
+        } else if (isMobileYouTubePage() && isWatchScreen()) {
+          if (window.history.length > 1) {
+            window.history.back();
+          } else {
+            window.location.href = 'https://m.youtube.com/';
+          }
         }
       } catch (_) {}
     }, 100);
@@ -857,28 +1015,31 @@
     }, 1800);
   }
 
-  // Filter streamingData.adaptiveFormats to prefer hardware-decoded <=1080p <=30fps H.264 (avc1)
+  // Filter streamingData.adaptiveFormats for smooth hardware playback
+  // TV: <=1080p <=30fps H.264 (avc1); Tablet: <=1080p SDR (no AV1)
   function optimizePlayerStreamingFormats(playerJson) {
     try {
       if (!playerJson || !playerJson.streamingData) return;
       const adaptive = playerJson.streamingData.adaptiveFormats;
       if (!Array.isArray(adaptive) || adaptive.length === 0) return;
 
+      const tvMode = isYouTubeTvPage();
       const filtered = adaptive.filter((fmt) => {
         if (!fmt || typeof fmt.mimeType !== 'string') return true;
         const mime = fmt.mimeType.toLowerCase();
         // Keep all audio tracks untouched
         if (mime.startsWith('audio/')) return true;
 
-        // Prefer H.264 (avc1) over VP9/AV1 which cause WebView GPU texture stutter
-        if (mime.includes('av01') || mime.includes('vp9') || mime.includes('vp09')) {
+        if (mime.includes('av01') || mime.includes('vp09.02') || mime.includes('vp9.2')) {
           return false;
         }
-        // Cap framerate at 30fps so WebView compositor never drops frames during UI overlays
-        if (typeof fmt.fps === 'number' && fmt.fps > 30) {
+        if (tvMode && (mime.includes('vp9') || mime.includes('vp09'))) {
           return false;
         }
-        // Cap video resolution at 1080p (1920x1080) to match 1080p WebView viewport
+        if (tvMode && typeof fmt.fps === 'number' && fmt.fps > 30) {
+          return false;
+        }
+        // Cap video resolution at 1080p (1920x1080)
         if (typeof fmt.height === 'number' && fmt.height > 1080) {
           return false;
         }
@@ -903,7 +1064,7 @@
   let lastPlayerPayload = null;
   let lastInspectedVideoId = null;
 
-  // Block inline thumbnail video previews from playing when not on the fullscreen #/watch screen
+  // Block inline thumbnail video previews from playing when not on the watch screen
   const origVideoPlay = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function (...args) {
     if (!isWatchScreen()) {
@@ -915,15 +1076,26 @@
     return origVideoPlay.apply(this, args);
   };
 
-  // When navigating into #/watch, inspect the player payload if it was prefetched just before navigation
-  window.addEventListener('hashchange', () => {
+  function handleRouteChange() {
+    const cfg = currentConfig || loadConfig();
+    if (cfg.hideShorts && isMobileYouTubePage() && window.location.pathname.startsWith('/shorts')) {
+      try {
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          window.location.href = 'https://m.youtube.com/';
+        }
+      } catch (_) {}
+      return;
+    }
+
     if (isWatchScreen() && lastPlayerPayload) {
       const vid = lastPlayerPayload.videoDetails && lastPlayerPayload.videoDetails.videoId;
       if (vid && vid !== lastInspectedVideoId) {
         lastInspectedVideoId = vid;
         inspectPlayerPayloadAndTranscript(lastPlayerPayload);
       }
-      // Resume video playback if it was held back before hash changed to #/watch
+      // Resume video playback if it was held back just before route updated to /watch
       try {
         const videos = document.querySelectorAll('video');
         videos.forEach((v) => {
@@ -932,8 +1104,53 @@
           }
         });
       } catch (_) {}
+    } else if (!isWatchScreen()) {
+      setTimeout(sweepLiveDomShelvesAndTiles, 300);
     }
-  });
+  }
+
+  window.addEventListener('hashchange', handleRouteChange);
+  window.addEventListener('popstate', handleRouteChange);
+  window.addEventListener('yt-navigate-finish', handleRouteChange);
+
+  // Hook History API so m.youtube.com SPA navigations (/watch, /shorts, /results) trigger handleRouteChange immediately
+  try {
+    const origPushState = history.pushState;
+    history.pushState = function (...args) {
+      const res = origPushState.apply(this, args);
+      handleRouteChange();
+      return res;
+    };
+    const origReplaceState = history.replaceState;
+    history.replaceState = function (...args) {
+      const res = origReplaceState.apply(this, args);
+      handleRouteChange();
+      return res;
+    };
+  } catch (_) {}
+
+  // Intercept window.ytInitialData & window.ytInitialPlayerResponse on m.youtube.com SSR pages
+  function hookGlobalInitialPayload(propName) {
+    try {
+      let currentVal = window[propName];
+      if (currentVal && typeof currentVal === 'object') {
+        processInnerTubeObject(currentVal);
+      }
+      Object.defineProperty(window, propName, {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return currentVal;
+        },
+        set(val) {
+          if (val && typeof val === 'object') {
+            processInnerTubeObject(val);
+          }
+          currentVal = val;
+        }
+      });
+    } catch (_) {}
+  }
 
   // Zero-copy, deduplicated InnerTube payload processor (never runs twice on the same payload, zero JSON.stringify overhead!)
   const processedPayloads = new WeakSet();
@@ -991,8 +1208,13 @@
     };
   }
 
+  if (isMobileYouTubePage()) {
+    hookGlobalInitialPayload('ytInitialData');
+    hookGlobalInitialPayload('ytInitialPlayerResponse');
+  }
+
   // Also sanitize initial page data or live-rendered DOM shelves/tiles when rules change dynamically
-  // Never run during fullscreen video playback (#/watch) so the main thread stays 100% idle for smooth 60fps video!
+  // Never run during fullscreen video playback (/watch) so the main thread stays 100% idle for smooth video!
   function sweepLiveDomShelvesAndTiles() {
     if (isWatchScreen()) return;
     try {
@@ -1000,7 +1222,55 @@
       const keywords = (cfg.titleKeywords || []).map((k) => (k || '').toLowerCase().trim()).filter(Boolean);
       const channels = (cfg.blockedChannels || []).map((c) => (c || '').toLowerCase().trim()).filter(Boolean);
 
-      // 1. Check rendered shelves (ytlr-shelf-renderer, ytlr-item-section-renderer)
+      function matchesBlockedText(textLower) {
+        for (const kw of keywords) {
+          if (textLower.includes(kw)) return true;
+        }
+        for (const ch of channels) {
+          if (textLower.includes(ch)) return true;
+        }
+        return false;
+      }
+
+      if (isMobileYouTubePage()) {
+        // Hide Shorts shelves and Shorts bottom tab on m.youtube.com
+        if (cfg.hideShorts) {
+          document
+            .querySelectorAll('ytm-reel-shelf-renderer, ytm-shorts-lockup-view-model')
+            .forEach((el) => {
+              el.style.display = 'none';
+            });
+          document.querySelectorAll('ytm-pivot-bar-item-renderer').forEach((tab) => {
+            if ((tab.textContent || '').trim().toLowerCase() === 'shorts') {
+              tab.style.display = 'none';
+            }
+          });
+          document.querySelectorAll('ytm-rich-section-renderer, ytm-grid-shelf-view-model').forEach((sec) => {
+            if (
+              sec.querySelector('ytm-shorts-lockup-view-model, ytm-reel-shelf-renderer') ||
+              (sec.textContent || '').trim().toLowerCase().startsWith('shorts')
+            ) {
+              sec.style.display = 'none';
+            }
+          });
+        }
+
+        // Sweep rendered mobile/tablet video cards
+        const mobileCards = document.querySelectorAll(
+          'ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-lockup-view-model'
+        );
+        mobileCards.forEach((card) => {
+          if (card.style.display === 'none') return;
+          const cardText = ((card.textContent || '') + ' ' + (card.getAttribute('aria-label') || '')).toLowerCase();
+          if (matchesBlockedText(cardText)) {
+            const container = card.closest('ytm-rich-item-renderer') || card;
+            container.style.display = 'none';
+          }
+        });
+        return;
+      }
+
+      // TV Mode: Check rendered shelves (ytlr-shelf-renderer, ytlr-rich-shelf-renderer)
       const shelves = document.querySelectorAll('ytlr-shelf-renderer, ytlr-rich-shelf-renderer');
       shelves.forEach((shelfEl) => {
         const headerEl = shelfEl.querySelector('ytlr-shelf-header-renderer, .ytlr-shelf-header-renderer');
@@ -1010,19 +1280,8 @@
         if (cfg.hideShorts && headerText === 'shorts') {
           hideWholeShelf = true;
         }
-        if (!hideWholeShelf && headerText) {
-          for (const kw of keywords) {
-            if (headerText.includes(kw)) {
-              hideWholeShelf = true;
-              break;
-            }
-          }
-          for (const ch of channels) {
-            if (headerText.includes(ch)) {
-              hideWholeShelf = true;
-              break;
-            }
-          }
+        if (!hideWholeShelf && headerText && matchesBlockedText(headerText)) {
+          hideWholeShelf = true;
         }
 
         // Also check if all visible tiles inside the shelf are hidden or empty placeholders
@@ -1030,22 +1289,7 @@
         let visibleTiles = 0;
         tiles.forEach((tile) => {
           const tileText = ((tile.textContent || '') + ' ' + (tile.getAttribute('aria-label') || '')).toLowerCase();
-          let blockTile = false;
-          for (const kw of keywords) {
-            if (tileText.includes(kw)) {
-              blockTile = true;
-              break;
-            }
-          }
-          if (!blockTile) {
-            for (const ch of channels) {
-              if (tileText.includes(ch)) {
-                blockTile = true;
-                break;
-              }
-            }
-          }
-          if (blockTile) {
+          if (matchesBlockedText(tileText)) {
             tile.style.display = 'none';
           } else if (tile.style.display !== 'none' && tileText.trim().length > 0) {
             visibleTiles++;

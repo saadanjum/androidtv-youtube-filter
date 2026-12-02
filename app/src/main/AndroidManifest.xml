@@ -33,8 +33,7 @@
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
             android:exported="true"
-            android:launchMode="singleTask"
-            android:screenOrientation="landscape">
+            android:launchMode="singleTask">
             <!-- Standard launcher so it works on tablets/phones/emulators too -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
